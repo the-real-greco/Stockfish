@@ -19,6 +19,7 @@
 #include "tt.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +27,7 @@
 #include <numeric>
 #include <vector>
 
+#include "attacks.h"
 #include "bitboard.h"
 #include "memory.h"
 #include "misc.h"
@@ -34,6 +36,76 @@
 
 namespace Stockfish {
 
+namespace {
+
+constexpr int MoveBits = 12;
+constexpr int MoveMask = (1 << MoveBits) - 1;
+
+// Escape lanes are two disjoint four-element sets of universally impossible
+// square-XOR displacements: {33,35,37,39} and {34,38,42,46}. Each carries an
+// eight-bit payload (six bits in the origin and two in the displacement).
+constexpr u16 encode_move(Move m) {
+    if (m.raw() <= MoveMask)
+        return m.raw();
+
+    const Square   from    = m.from_sq();
+    const Square   to      = m.to_sq();
+    const unsigned color   = rank_of(from) >= RANK_5;
+    unsigned       payload = 0, displacement = 0;
+    if (m.type_of() == PROMOTION)
+    {
+        payload = ((m.promotion_type() - KNIGHT) << 6) | (color << 5) | (file_of(from) << 2)
+                | (file_of(to) & 3);
+        displacement = 33 | ((payload >> 6) << 1);
+    }
+    else
+    {
+        payload = (unsigned(m.type_of() == CASTLING) << 7) | (color << 6) | (file_of(from) << 3)
+                | file_of(to);
+        displacement = 34 | ((payload >> 6) << 2);
+    }
+    const unsigned origin = payload & 63;
+    return u16((origin << 6) | (origin ^ displacement));
+}
+
+// Every special move is also a geometrically possible normal square pair.
+constexpr auto MoveCodes = []() constexpr {
+    std::array<u16, 1 << MoveBits> codes{};
+    codes[Move::null().raw()] = Move::null().raw();
+    const auto add            = [&](Move m) {
+        const u16 code = encode_move(m);
+        assert(!codes[code]);
+        codes[code] = m.raw();
+    };
+
+    for (Square from = SQ_A1; from <= SQ_H8; ++from)
+    {
+        const Color    c = rank_of(from) >= RANK_5 ? WHITE : BLACK;
+        const Rank     r = relative_rank(c, from);
+        const Bitboard attacks =
+          Attacks::attacks_bb(QUEEN, from) | Attacks::attacks_bb(KNIGHT, from);
+        for (Square to = SQ_A1; to <= SQ_H8; ++to)
+        {
+            if (!(attacks & to))
+                continue;
+            add(Move(from, to));
+            if (r == RANK_8 && rank_of(from) == rank_of(to))
+                add(Move::make<CASTLING>(from, to));
+            if (r == RANK_5 && (Attacks::attacks_bb(PAWN, from, c) & to))
+                add(Move::make<EN_PASSANT>(from, to));
+            if (r == RANK_7 && relative_rank(c, to) == RANK_8
+                && (Attacks::attacks_bb(KING, from) & to))
+                for (PieceType pt = KNIGHT; pt <= QUEEN; ++pt)
+                    add(Move::make<PROMOTION>(from, to, pt));
+        }
+    }
+    return codes;
+}();
+
+constexpr Move decode_move(u16 code) { return Move(MoveCodes[code & MoveMask]); }
+
+}  // namespace
+
 
 // TTEntry struct is the 8 bytes transposition table entry, defined as:
 //
@@ -41,7 +113,8 @@ namespace Stockfish {
 // pv node     1 bit
 // bound type  2 bit
 // generation  5 bit
-// move       16 bit
+// move       12 bit
+// unused      4 bit
 // value      16 bit
 // evaluation 16 bit
 //
@@ -64,7 +137,7 @@ struct TTEntry {
     // Extract data from the TT entry. We have to convert TT internal bitfields
     // to external types.
     TTData read() const {
-        return TTData{Move(move16),
+        return TTData{decode_move(move16),
                       Value(value16),
                       Value(eval16),
                       Depth(DEPTH_NONE + depth8),
@@ -82,11 +155,11 @@ struct TTEntry {
     friend class TranspositionTable;
     friend struct TTWriter;
 
-    RelaxedAtomic<u8>   depth8;
-    RelaxedAtomic<u8>   genBound8;
-    RelaxedAtomic<Move> move16;
-    RelaxedAtomic<i16>  value16;
-    RelaxedAtomic<i16>  eval16;
+    RelaxedAtomic<u8>  depth8;
+    RelaxedAtomic<u8>  genBound8;
+    RelaxedAtomic<u16> move16;  // 12-bit move encoding
+    RelaxedAtomic<i16> value16;
+    RelaxedAtomic<i16> eval16;
 };
 
 // A TranspositionTable is an array of Cluster, of size clusterCount. Each
@@ -106,6 +179,7 @@ struct Cluster {
     TTEntry            entry[ClusterSize];
 };
 
+static_assert(sizeof(TTEntry) == 8);
 static_assert(sizeof(Cluster) == 32, "Suboptimal Cluster size");
 
 // Populates the TTEntry and its key with a new node's data, possibly overwriting
@@ -121,7 +195,7 @@ void TTWriter::write(
 
     // Preserve the old ttmove if we don't have a new one
     if (m || keyDiff)
-        entry.move16 = m;
+        entry.move16 = encode_move(m);
 
     // Overwrite less valuable entries (cheapest checks first)
     if (b == BOUND_EXACT || keyDiff || d - DEPTH_NONE + 2 * pv > entry.depth8 - 4
