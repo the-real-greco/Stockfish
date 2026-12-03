@@ -68,15 +68,15 @@ constexpr u16 encode_move(Move m) {
     return u16((origin << 6) | (origin ^ displacement));
 }
 
-// Every special move is also a geometrically possible normal square pair.
-constexpr auto MoveCodes = []() constexpr {
+// Build the inverse mapping for normal moves and all special moves.
+constexpr auto MoveCodes = [] {
     std::array<u16, 1 << MoveBits> codes{};
-    codes[Move::null().raw()] = Move::null().raw();
-    const auto add            = [&](Move m) {
-        const u16 code = encode_move(m);
-        assert(!codes[code]);
-        codes[code] = m.raw();
+    const auto                     add = [&](Move m) {
+        auto& entry = codes[encode_move(m)];
+        assert(!entry);
+        entry = m.raw();
     };
+    add(Move::null());
 
     for (Square from = SQ_A1; from <= SQ_H8; ++from)
     {
@@ -84,6 +84,7 @@ constexpr auto MoveCodes = []() constexpr {
         const Rank     r = relative_rank(c, from);
         const Bitboard attacks =
           Attacks::attacks_bb(QUEEN, from) | Attacks::attacks_bb(KNIGHT, from);
+
         for (Square to = SQ_A1; to <= SQ_H8; ++to)
         {
             if (!(attacks & to))
