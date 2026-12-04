@@ -82,8 +82,20 @@ class K32H3 {
     static constexpr IndexType BlockDimensions =
       static_cast<IndexType>(SQUARE_NB / 2) * static_cast<IndexType>(PS_NB);
 
-    static constexpr IndexType block_offset(int block) {
-        return IndexType(block) * BlockDimensions;
+    // The serialized dimensions are unchanged. At runtime, omit the rook and queen
+    // rows of block 0 and the opposing queen rows of block 1.
+    static constexpr IndexType BlockStrides[NumBlocks] = {PS_W_ROOK + SQUARE_NB, PS_KING, PS_NB};
+    static constexpr IndexType BlockOffsets[NumBlocks + 1] = {
+      0, 32 * BlockStrides[0], 32 * (BlockStrides[0] + BlockStrides[1]),
+      32 * (BlockStrides[0] + BlockStrides[1] + BlockStrides[2])};
+    static constexpr IndexType CompactDimensions = BlockOffsets[NumBlocks];
+
+    static constexpr IndexType block_offset(int block) { return BlockOffsets[block]; }
+
+    static constexpr bool is_unused(int block, IndexType index) {
+        const IndexType ps = index % PS_NB;
+        return (block == 0 && ps >= PS_W_ROOK && ps < PS_KING)
+            || (block == 1 && ps >= PS_B_QUEEN && ps < PS_KING);
     }
 
     // Number of feature dimensions (67,584 piece-squares)
@@ -104,6 +116,16 @@ class K32H3 {
     // clang-format on
 #undef B
 
+   private:
+    static constexpr u16 piece_offset(int block, Color perspective, Piece pc) {
+        u16 offset = 0;
+        for (IndexType ps = 0; ps < PieceSquareIndex[perspective][pc]; ps += SQUARE_NB)
+            if (!is_unused(block, ps))
+                offset += SQUARE_NB;
+        return offset;
+    }
+
+   public:
     // Maximum number of simultaneously active features.
     static constexpr IndexType MaxActiveDimensions = 32;
     using IndexList                                = ValueList<u16, MaxActiveDimensions>;
@@ -117,17 +139,18 @@ class K32H3 {
                               Bitboard                            addedBB,
                               Color                               perspective,
                               Square                              ksq,
+                              int                                 block,
                               IndexList&                          removed,
                               IndexList&                          added);
 #endif
 
     // Index of a feature within its block for a given king position and another piece
     // on some square
-    static IndexType make_index(Color perspective, Square s, Piece pc, Square ksq);
+    static IndexType make_index(Color perspective, Square s, Piece pc, Square ksq, int block);
 
     // Get a list of indices for recently changed features
     static void append_changed_indices(
-      Color perspective, Square ksq, const DiffType& diff, IndexList& removed, IndexList& added);
+      Color c, Square ksq, int block, const DiffType& diff, IndexList& removed, IndexList& added);
 
     // Returns whether the change stored in this DirtyPiece means that a full
     // accumulator refresh is required

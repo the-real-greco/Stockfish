@@ -96,8 +96,8 @@ class FeatureTransformer {
     static constexpr IndexType PairWeightSize        = PairInputDimensions * HalfDimensions;
     static constexpr IndexType ThreatAndPpWeightSize = ThreatAndPpDimensions * HalfDimensions;
 
-    using BiasesArray            = std::array<BiasType, HalfDimensions>;
-    using WeightArray            = std::array<WeightType, HalfDimensions * PsqDimensions>;
+    using BiasesArray = std::array<BiasType, HalfDimensions>;
+    using WeightArray = std::array<WeightType, HalfDimensions * PSQFeatureSet::CompactDimensions>;
     using ThreatAndPpWeightArray = std::array<ThreatWeightType, ThreatAndPpWeightSize>;
 
     // Size of forward propagation buffer
@@ -203,7 +203,20 @@ class FeatureTransformer {
         read_little_endian(stream, threatWeightData(), ThreatWeightSize);
         read_little_endian(stream, pawnPairWeightData(), PairWeightSize);
 
-        read_little_endian(stream, weights.data(), weights.size());
+        std::array<WeightType, HalfDimensions> discarded{};
+        auto*                                  weight = weights.data();
+        for (int block = 0; block < PSQFeatureSet::NumBlocks; ++block)
+            for (IndexType i = 0; i < PSQFeatureSet::BlockDimensions; ++i)
+                if (PSQFeatureSet::is_unused(block, i))
+                    read_little_endian(stream, discarded.data(), HalfDimensions);
+                else
+                {
+                    read_little_endian(stream, weight, HalfDimensions);
+                    weight += HalfDimensions;
+                }
+
+        if (!stream)
+            return false;
 
         permute_weights();
 
@@ -221,7 +234,18 @@ class FeatureTransformer {
         write_little_endian(stream, copy->threatWeightData(), ThreatWeightSize);
         write_little_endian(stream, copy->pawnPairWeightData(), PairWeightSize);
 
-        write_little_endian(stream, copy->weights.data(), copy->weights.size());
+        // Unreachable rows are not stored. Write zeros to retain the network file format.
+        const std::array<WeightType, HalfDimensions> zero{};
+        const auto*                                  weight = copy->weights.data();
+        for (int block = 0; block < PSQFeatureSet::NumBlocks; ++block)
+            for (IndexType i = 0; i < PSQFeatureSet::BlockDimensions; ++i)
+                if (PSQFeatureSet::is_unused(block, i))
+                    write_little_endian(stream, zero.data(), HalfDimensions);
+                else
+                {
+                    write_little_endian(stream, weight, HalfDimensions);
+                    weight += HalfDimensions;
+                }
 
         return !stream.fail();
     }
