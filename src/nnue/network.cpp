@@ -125,6 +125,14 @@ bool Network::save(const EvalFile& evalFile, const std::optional<fs::path>& file
         return false;
     }
 
+    if (!featureTransformer.can_export())
+    {
+        sync_cout << "Failed to export a net. Nonzero unused feature weights were discarded. "
+                     "The original network file is required for an exact export."
+                  << sync_endl;
+        return false;
+    }
+
     fs::path      actualFilename = filename.value_or(evalFile.defaultName);
     std::ofstream stream(actualFilename, std::ios_base::binary);
 

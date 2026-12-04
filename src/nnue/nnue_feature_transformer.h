@@ -32,6 +32,7 @@
 #include "nnue_accumulator.h"
 #include "nnue_architecture.h"
 #include "nnue_common.h"
+#include "psq_compact.h"
 #include "simd.h"
 
 namespace Stockfish::Eval::NNUE {
@@ -97,7 +98,7 @@ class FeatureTransformer {
     static constexpr IndexType ThreatAndPpWeightSize = ThreatAndPpDimensions * HalfDimensions;
 
     using BiasesArray            = std::array<BiasType, HalfDimensions>;
-    using WeightArray            = std::array<WeightType, HalfDimensions * PsqDimensions>;
+    using WeightArray            = std::array<WeightType, HalfDimensions * PsqCompact::Rows>;
     using ThreatAndPpWeightArray = std::array<ThreatWeightType, ThreatAndPpWeightSize>;
 
     // Size of forward propagation buffer
@@ -203,12 +204,31 @@ class FeatureTransformer {
         read_little_endian(stream, threatWeightData(), ThreatWeightSize);
         read_little_endian(stream, pawnPairWeightData(), PairWeightSize);
 
-        read_little_endian(stream, weights.data(), weights.size());
+        discardedWeightsNonzero = false;
+        std::array<WeightType, HalfDimensions> discarded{};
+        for (int block = 0; block < PSQFeatureSet::NumBlocks; ++block)
+            for (IndexType row = 0; row < PSQFeatureSet::BlockDimensions; ++row)
+            {
+                const auto index = PsqCompact::index(block, row);
+                auto*      target =
+                  index == PsqCompact::Missing
+                         ? discarded.data()
+                         : weights.data()
+                        + usize(PsqCompact::Tables.offsets[block] + index) * HalfDimensions;
+                read_little_endian(stream, target, HalfDimensions);
+                if (!stream)
+                    return false;
+                if (index == PsqCompact::Missing && !discardedWeightsNonzero)
+                    discardedWeightsNonzero = std::any_of(discarded.begin(), discarded.end(),
+                                                          [](WeightType w) { return w != 0; });
+            }
 
         permute_weights();
 
         return !stream.fail();
     }
+
+    bool can_export() const { return !discardedWeightsNonzero; }
 
     // Write network parameters
     bool write_parameters(std::ostream& stream) const {
@@ -221,7 +241,19 @@ class FeatureTransformer {
         write_little_endian(stream, copy->threatWeightData(), ThreatWeightSize);
         write_little_endian(stream, copy->pawnPairWeightData(), PairWeightSize);
 
-        write_little_endian(stream, copy->weights.data(), copy->weights.size());
+        // Restore the omitted feature rows in the legacy format.
+        const std::array<WeightType, HalfDimensions> zeros{};
+        for (int block = 0; block < PSQFeatureSet::NumBlocks; ++block)
+            for (IndexType row = 0; row < PSQFeatureSet::BlockDimensions; ++row)
+            {
+                const auto  index = PsqCompact::index(block, row);
+                const auto* source =
+                  index == PsqCompact::Missing
+                    ? zeros.data()
+                    : copy->weights.data()
+                        + usize(PsqCompact::Tables.offsets[block] + index) * HalfDimensions;
+                write_little_endian(stream, source, HalfDimensions);
+            }
 
         return !stream.fail();
     }
@@ -235,12 +267,13 @@ class FeatureTransformer {
         hash_combine(h, get_raw_data_hash(threatAndPpWeights));
 
         hash_combine(h, get_hash_value());
+        hash_combine(h, discardedWeightsNonzero);
 
         return h;
     }
 
     const WeightType* psq_weights(int block) const {
-        return &weights[usize(PSQFeatureSet::block_offset(block)) * HalfDimensions];
+        return &weights[usize(PsqCompact::Tables.offsets[block]) * HalfDimensions];
     }
 
     // Convert input features
@@ -439,6 +472,9 @@ class FeatureTransformer {
     static_assert(PairFeatureSet::IndexBase == ThreatFeatureSet::Dimensions);
 
     alignas(CacheLineSize) ThreatAndPpWeightArray threatAndPpWeights;
+
+   private:
+    bool discardedWeightsNonzero = false;
 };
 
 }  // namespace Stockfish::Eval::NNUE
