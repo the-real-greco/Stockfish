@@ -21,6 +21,8 @@
 #include "k32h3.h"
 
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 
 #if defined(USE_AVX512ICL)
     #include "../../bitboard.h"
@@ -39,6 +41,7 @@ void K32H3::write_indices(const std::array<Piece, SQUARE_NB>& oldPieces,
                           Bitboard                            addedBB,
                           Color                               perspective,
                           Square                              ksq,
+                          int                                 block,
                           IndexList&                          removed,
                           IndexList&                          added) {
 
@@ -48,17 +51,37 @@ void K32H3::write_indices(const std::array<Piece, SQUARE_NB>& oldPieces,
     const __m512i vecOldPieces = _mm512_loadu_si512(oldPieces.data());
     const __m512i vecNewPieces = _mm512_loadu_si512(newPieces.data());
 
-    // PieceSquareIndex and KingBuckets are multiples of 64, while s and orient use only the low
-    // six bits. Therefore no carry crosses bit 6, and
-    // (s ^ orient) + psi[pc] + kingBucket == s ^ (psi[pc] + kingBucket + orient),
-    // allowing the orientation to be folded into the per-piece lookup offset.
-    const u16     flip       = 56 * perspective;
-    const u16     orient     = u16(OrientTBL[ksq]) ^ flip;
-    const u16     kingBucket = u16(KingBuckets[int(ksq) ^ flip]);
-    const __m512i psi =
-      _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) PieceSquareIndex[perspective]));
+    alignas(64) static constexpr auto pieceOffsets = [] {
+        std::array<std::array<std::array<u16, PIECE_NB>, COLOR_NB>, NumBlocks> table{};
+        for (int b = 0; b < NumBlocks; ++b)
+            for (int c = 0; c < COLOR_NB; ++c)
+                for (int pc = 0; pc < PIECE_NB; ++pc)
+                    table[b][c][pc] = compact_piece_offset(b, Color(c), Piece(pc));
+        return table;
+    }();
+    static constexpr std::array<int, NumBlocks> strides = {bucket_stride(0), bucket_stride(1),
+                                                           bucket_stride(2)};
+    const u16                                   flip    = 56 * perspective;
+    const u16                                   orient  = u16(OrientTBL[ksq]) ^ flip;
+    const u16     kingBucket = u16(KingBuckets[int(ksq) ^ flip] / PS_NB * strides[block]);
+    const __m512i psi        = _mm512_castsi256_si512(
+      _mm256_loadu_si256((const __m256i*) pieceOffsets[block][perspective].data()));
     const __m512i psi_plus_offset =
-      _mm512_add_epi16(psi, _mm512_set1_epi16(u16(kingBucket + orient)));
+      _mm512_add_epi16(psi, _mm512_set1_epi16(u16(kingBucket + (CompactPawns ? 0 : orient))));
+    #if defined(NNP_CHECK_DIRECT)
+    for (Bitboard bb = removedBB; bb;)
+    {
+        const Square sq = pop_lsb(bb);
+        if (!reachable(block, perspective, sq, oldPieces[sq]))
+            std::abort();
+    }
+    for (Bitboard bb = addedBB; bb;)
+    {
+        const Square sq = pop_lsb(bb);
+        if (!reachable(block, perspective, sq, newPieces[sq]))
+            std::abort();
+    }
+    #endif
 
     __m512i removed_squares = _mm512_maskz_compress_epi8(removedBB, AllSquares);
     __m512i added_squares   = _mm512_maskz_compress_epi8(addedBB, AllSquares);
@@ -70,10 +93,15 @@ void K32H3::write_indices(const std::array<Piece, SQUARE_NB>& oldPieces,
     removed_pieces  = _mm512_cvtepi8_epi16(_mm512_castsi512_si256(removed_pieces));
     added_pieces    = _mm512_cvtepi8_epi16(_mm512_castsi512_si256(added_pieces));
 
-    const __m512i removed_indices =
-      _mm512_xor_si512(removed_squares, _mm512_permutexvar_epi16(removed_pieces, psi_plus_offset));
-    const __m512i added_indices =
-      _mm512_xor_si512(added_squares, _mm512_permutexvar_epi16(added_pieces, psi_plus_offset));
+    const auto encode = [&](const __m512i squares, const __m512i pieces) {
+        const __m512i offsets = _mm512_permutexvar_epi16(pieces, psi_plus_offset);
+        if constexpr (CompactPawns)
+            return _mm512_add_epi16(_mm512_xor_si512(squares, _mm512_set1_epi16(orient)), offsets);
+        else
+            return _mm512_xor_si512(squares, offsets);
+    };
+    const __m512i removed_indices = encode(removed_squares, removed_pieces);
+    const __m512i added_indices   = encode(added_squares, added_pieces);
 
     _mm512_storeu_si512(write_removed, removed_indices);
     _mm512_storeu_si512(write_added, added_indices);
@@ -83,38 +111,54 @@ void K32H3::write_indices(const std::array<Piece, SQUARE_NB>& oldPieces,
 // Index of a feature within its block for a given king position and another piece on
 // some square
 
-IndexType K32H3::make_index(Color perspective, Square s, Piece pc, Square ksq) {
+IndexType K32H3::make_index(Color perspective, Square s, Piece pc, Square ksq, int block) {
     alignas(64) static constexpr auto offsets = [] {
-        std::array<std::array<u16, PIECE_NB>, COLOR_NB * SQUARE_NB> table{};
-        for (int c = 0; c < COLOR_NB; ++c)
-            for (int sq = 0; sq < SQUARE_NB; ++sq)
-            {
-                const u16 flip       = 56 * c;
-                const u16 orient     = u16(OrientTBL[sq]) ^ flip;
-                const u16 kingBucket = u16(KingBuckets[sq ^ flip]);
-                for (int pieceIndex = 0; pieceIndex < PIECE_NB; ++pieceIndex)
-                    table[c * SQUARE_NB + sq][pieceIndex] =
-                      PieceSquareIndex[c][pieceIndex] + kingBucket + orient;
-            }
+        std::array<std::array<std::array<u16, PIECE_NB>, COLOR_NB * SQUARE_NB>, NumBlocks> table{};
+        for (int b = 0; b < NumBlocks; ++b)
+            for (int c = 0; c < COLOR_NB; ++c)
+                for (int sq = 0; sq < SQUARE_NB; ++sq)
+                {
+                    const u16 flip       = 56 * c;
+                    const u16 orient     = u16(OrientTBL[sq]) ^ flip;
+                    const u16 kingBucket = u16(KingBuckets[sq ^ flip] / PS_NB * bucket_stride(b));
+                    for (int p = 0; p < PIECE_NB; ++p)
+                        table[b][c * SQUARE_NB + sq][p] =
+                          u16(compact_piece_offset(b, Color(c), Piece(p)) + kingBucket
+                              + (CompactPawns ? 0 : orient));
+                }
         return table;
     }();
-
-    return IndexType(s) ^ offsets[perspective * SQUARE_NB + ksq][pc];
+#if defined(NNP_CHECK_DIRECT)
+    if (!reachable(block, perspective, s, pc))
+    {
+        std::fprintf(stderr, "NNP_FORBIDDEN block=%d piece=%d square=%d\n", block, int(pc), int(s));
+        std::abort();
+    }
+#endif
+    const u16 offset = offsets[block][perspective * SQUARE_NB + ksq][pc];
+    if constexpr (CompactPawns)
+        return u16(offset + (IndexType(s) ^ u16(OrientTBL[ksq]) ^ (56 * perspective)));
+    else
+        return IndexType(s) ^ offset;
 }
 
 // Get a list of indices for recently changed features
 
-void K32H3::append_changed_indices(
-  Color perspective, Square ksq, const DiffType& diff, IndexList& removed, IndexList& added) {
-    removed.push_back(make_index(perspective, diff.from, diff.pc, ksq));
+void K32H3::append_changed_indices(Color           perspective,
+                                   Square          ksq,
+                                   int             block,
+                                   const DiffType& diff,
+                                   IndexList&      removed,
+                                   IndexList&      added) {
+    removed.push_back(make_index(perspective, diff.from, diff.pc, ksq, block));
     if (diff.to != SQ_NONE)
-        added.push_back(make_index(perspective, diff.to, diff.pc, ksq));
+        added.push_back(make_index(perspective, diff.to, diff.pc, ksq, block));
 
     if (diff.remove_sq != SQ_NONE)
-        removed.push_back(make_index(perspective, diff.remove_sq, diff.remove_pc, ksq));
+        removed.push_back(make_index(perspective, diff.remove_sq, diff.remove_pc, ksq, block));
 
     if (diff.add_sq != SQ_NONE)
-        added.push_back(make_index(perspective, diff.add_sq, diff.add_pc, ksq));
+        added.push_back(make_index(perspective, diff.add_sq, diff.add_pc, ksq, block));
 }
 
 int K32H3::block(const Position& pos, Color perspective) {
