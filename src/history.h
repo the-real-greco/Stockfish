@@ -32,6 +32,7 @@
 #include "memory.h"
 #include "misc.h"
 #include "position.h"
+#include "types.h"
 
 namespace Stockfish {
 
@@ -120,15 +121,54 @@ struct DynStats {
     LargePagePtr<T[]> data;
 };
 
+constexpr int MoveBits = 12;
+constexpr int MoveMask = (1 << MoveBits) - 1;
+
+// Escape lanes are two disjoint four-element sets of universally impossible
+// square-XOR displacements: {33,35,37,39} and {34,38,42,46}. Each carries an
+// eight-bit payload (six bits in the origin and two in the displacement).
+constexpr u16 encode_move(Move m) {
+    if (m.raw() <= MoveMask)
+        return m.raw();
+
+    const Square   from    = m.from_sq();
+    const Square   to      = m.to_sq();
+    const unsigned color   = rank_of(from) >= RANK_5;
+    unsigned       payload = 0, displacement = 0;
+    if (m.type_of() == PROMOTION)
+    {
+        payload = ((m.promotion_type() - KNIGHT) << 6) | (color << 5) | (file_of(from) << 2)
+                | (file_of(to) & 3);
+        displacement = 33 | ((payload >> 6) << 1);
+    }
+    else
+    {
+        payload = (unsigned(m.type_of() == CASTLING) << 7) | (color << 6) | (file_of(from) << 3)
+                | file_of(to);
+        displacement = 34 | ((payload >> 6) << 2);
+    }
+    const unsigned origin = payload & 63;
+    return u16((origin << 6) | (origin ^ displacement));
+}
+
+// Keep rare special-move encoding out of the normal history access path.
+sf_noinline inline u16 encode_special_history_move(Move m) { return encode_move(m); }
+
+inline u16 history_index(Move m) {
+    return m.raw() <= MoveMask ? m.raw() : encode_special_history_move(m);
+}
+
+constexpr int MOVE_HISTORY_SIZE = 1 << MoveBits;
+
 // ButterflyHistory records how often quiet moves have been successful or unsuccessful
 // during the current search, and is used for reduction and move ordering decisions.
-// It uses 2 tables (one for each color) indexed by the move's from and to squares,
+// It uses 2 tables (one for each color) indexed by the encoded move,
 // see https://www.chessprogramming.org/Butterfly_Boards
-using ButterflyHistory = Stats<i16, 7183, COLOR_NB, UINT_16_HISTORY_SIZE>;
+using ButterflyHistory = Stats<i16, 7183, COLOR_NB, MOVE_HISTORY_SIZE>;
 
-// LowPlyHistory is addressed by ply and move's from and to squares, used
+// LowPlyHistory is addressed by ply and encoded move, used
 // to improve move ordering near the root
-using LowPlyHistory = Stats<i16, 7183, LOW_PLY_HISTORY_SIZE, UINT_16_HISTORY_SIZE>;
+using LowPlyHistory = Stats<i16, 7183, LOW_PLY_HISTORY_SIZE, MOVE_HISTORY_SIZE>;
 
 // CapturePieceToHistory is addressed by a move's [piece][to][attacked to][captured piece type]
 using CapturePieceToHistory = Stats<i16, 10692, PIECE_NB, SQUARE_NB, 2, PIECE_TYPE_NB>;
